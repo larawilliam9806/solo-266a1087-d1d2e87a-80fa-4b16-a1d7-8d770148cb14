@@ -20,6 +20,13 @@ Design notes
     - only datagrams received under the new program are delivered.
   The switch never waits for the backlog to drain; at most it waits for one
   in-flight datagram.
+* All terminals share one UDP egress socket, so the number of sender sockets
+  has a fixed bound (one) no matter how many terminals are registered. When
+  the egress is back-pressured (kernel send buffer full), a send waits for
+  the socket to become writable again and is then retried, so datagrams
+  stuck behind a full egress flow once it recovers — without waiting for new
+  packets to arrive. See :class:`_SendSocket` for why the writability wait
+  must be serialised.
 
 This module imports only the standard library so the core logic is testable
 without any web framework installed.
@@ -124,13 +131,23 @@ class Forwarder:
         self._terminals: Dict[str, Terminal] = {}
         self._transports: list[asyncio.DatagramTransport] = []
         self._protocols: list["_IngestProtocol"] = []
-        self._sender_sock: Optional[socket.socket] = None
+        self._send_socket: Optional[_SendSocket] = None
         self._send = send  # test hook: async (sockaddr, payload) -> None
         self._closed = False
 
     @property
     def programs(self) -> Dict[str, Program]:
         return dict(self._programs)
+
+    @property
+    def send_socket_count(self) -> int:
+        """UDP sender sockets currently open.
+
+        The bound is fixed (at most one shared egress socket) and does not
+        grow with the number of registered terminals.
+        """
+
+        return 1 if self._send_socket is not None else 0
 
     # ------------------------------------------------------------------ ingest
     async def start(self) -> None:
@@ -139,8 +156,8 @@ class Forwarder:
         if self._transports:
             return
         loop = asyncio.get_running_loop()
-        if self._sender_sock is None:
-            self._sender_sock = _make_sender_socket()
+        if self._send_socket is None:
+            self._send_socket = _SendSocket()
         for program in self.settings.programs:
             sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
             sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -389,10 +406,9 @@ class Forwarder:
         if self._send is not None:
             await self._send(terminal.address, payload)
             return
-        loop = asyncio.get_running_loop()
-        if self._sender_sock is None:
-            self._sender_sock = _make_sender_socket()
-        await loop.sock_sendto(self._sender_sock, payload, terminal.address)
+        if self._send_socket is None:
+            self._send_socket = _SendSocket()
+        await self._send_socket.sendto(payload, terminal.address)
 
     async def close(self) -> None:
         self._closed = True
@@ -410,9 +426,82 @@ class Forwarder:
         self._subscribers = {program_id: set() for program_id in self._programs}
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
-        if self._sender_sock is not None:
-            self._sender_sock.close()
-            self._sender_sock = None
+        if self._send_socket is not None:
+            self._send_socket.close()
+            self._send_socket = None
+
+
+class _SendSocket:
+    """The single shared UDP egress socket and its writability gate.
+
+    Every terminal's sender task sends through this one socket, so the number
+    of sender sockets is bounded by one regardless of how many terminals are
+    registered.
+
+    Why the lock: asyncio keeps exactly *one* writability callback per file
+    descriptor. If two coroutines waited for the same socket to become
+    writable at the same time (e.g. two terminals whose sends both hit a full
+    egress), the second registration would silently replace the first one and
+    the first coroutine would never wake up — its datagrams would stay stuck
+    even after the egress recovered. To prevent that, a coroutine only waits
+    for writability while holding :attr:`_lock`, so at most one waiter is
+    ever registered on the descriptor. Sends that can complete immediately
+    still run without the lock, so a terminal parked behind backpressure
+    never delays terminals whose sends can proceed.
+    """
+
+    def __init__(self, sock: Optional[socket.socket] = None) -> None:
+        self._sock = sock if sock is not None else _make_sender_socket()
+        self._lock = asyncio.Lock()
+
+    async def sendto(self, payload: bytes, address: SockAddr) -> None:
+        """Send one datagram, waiting out egress backpressure if needed.
+
+        ``BlockingIOError`` is never propagated: while the egress is full the
+        coroutine waits for the socket to become writable again and then
+        retries, so a stuck datagram is delivered as soon as the egress
+        recovers, without waiting for new traffic. Cancellation (e.g. the
+        terminal being unregistered) aborts the wait and always unregisters
+        the writability callback. Any other ``OSError`` is propagated to the
+        caller.
+        """
+
+        try:
+            # Fast path: no lock, so terminals that can send right now are
+            # never queued behind a terminal waiting out backpressure.
+            self._sock.sendto(payload, address)
+            return
+        except (BlockingIOError, InterruptedError):
+            pass
+        async with self._lock:
+            loop = asyncio.get_running_loop()
+            while True:
+                # Retry first: the egress may have recovered while this
+                # coroutine was queued on the lock.
+                try:
+                    self._sock.sendto(payload, address)
+                    return
+                except (BlockingIOError, InterruptedError):
+                    pass
+                writable = loop.create_future()
+
+                def _on_writable(
+                    future: "asyncio.Future[None]" = writable,
+                ) -> None:
+                    if not future.done():
+                        future.set_result(None)
+
+                loop.add_writer(self._sock.fileno(), _on_writable)
+                try:
+                    await writable
+                finally:
+                    # Always unregister, even when cancelled, so a terminal
+                    # unregistered while waiting cannot leak a writer that
+                    # would fire on every subsequent writable event.
+                    loop.remove_writer(self._sock.fileno())
+
+    def close(self) -> None:
+        self._sock.close()
 
 
 def _make_sender_socket() -> socket.socket:

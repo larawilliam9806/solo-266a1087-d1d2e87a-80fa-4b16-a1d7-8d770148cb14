@@ -8,11 +8,12 @@ Run with::
 from __future__ import annotations
 
 import asyncio
+import os
 import socket
 import unittest
 
 from app.config import Program, Settings, settings_from_env
-from app.forwarder import Forwarder, parse_address
+from app.forwarder import Forwarder, _SendSocket, parse_address
 
 
 async def wait_for(predicate, timeout: float = 2.0, what: str = "condition"):
@@ -35,12 +36,18 @@ class Network:
     def __init__(self) -> None:
         self.sent: list[tuple[tuple, bytes, float]] = []
         self.gates: dict[tuple, asyncio.Event] = {}
+        self.failing: set[tuple] = set()
         self.awaiting = 0
 
     def block(self, address: str) -> asyncio.Event:
         gate = asyncio.Event()
         self.gates[_addr(address)] = gate
         return gate
+
+    def fail(self, address: str) -> None:
+        """Make every send to ``address`` raise ``OSError`` (bad endpoint)."""
+
+        self.failing.add(_addr(address))
 
     async def send(self, address: tuple, payload: bytes) -> None:
         gate = self.gates.get(address)
@@ -50,6 +57,8 @@ class Network:
                 await gate.wait()
             finally:
                 self.awaiting -= 1
+        if address in self.failing:
+            raise OSError("simulated send failure")
         self.sent.append((address, payload, asyncio.get_running_loop().time()))
 
     def payloads(self, address: str | None = None) -> list[bytes]:
@@ -189,6 +198,226 @@ class BoundedBacklogTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(gaps, "expected several sends")
         for gap in gaps:
             self.assertGreaterEqual(gap, 0.04)
+
+
+class _PipeSocket:
+    """A fake non-blocking UDP socket with real, controllable backpressure.
+
+    Writability comes from an OS pipe: while the pipe buffer is full the fd
+    is not writable and ``sendto`` raises ``BlockingIOError``; draining the
+    pipe makes it writable again. This exercises :class:`_SendSocket`'s
+    writability wait deterministically, without depending on kernel UDP
+    buffer sizes.
+    """
+
+    def __init__(self) -> None:
+        self._read, self._write = os.pipe()
+        os.set_blocking(self._read, False)
+        os.set_blocking(self._write, False)
+        self.sent: list[tuple[bytes, tuple]] = []
+
+    def fileno(self) -> int:
+        return self._write
+
+    def sendto(self, payload: bytes, address: tuple) -> int:
+        # Raises BlockingIOError while the pipe (the "egress") is full.
+        os.write(self._write, b"\x00")
+        self.sent.append((payload, address))
+        return len(payload)
+
+    def fill(self) -> None:
+        """Fill the pipe buffer so the fd stops being writable."""
+
+        try:
+            while True:
+                os.write(self._write, b"\x00" * 4096)
+        except BlockingIOError:
+            pass
+
+    def drain(self) -> None:
+        """Empty the pipe so the fd becomes writable again."""
+
+        try:
+            while os.read(self._read, 1 << 16):
+                pass
+        except BlockingIOError:
+            pass
+
+    def close(self) -> None:
+        os.close(self._read)
+        os.close(self._write)
+
+
+class EgressSocketTests(unittest.IsolatedAsyncioTestCase):
+    """``_SendSocket``: the shared egress socket's backpressure behaviour."""
+
+    async def asyncSetUp(self) -> None:
+        self.pipe = _PipeSocket()
+        self.addCleanup(self.pipe.close)
+        self.egress = _SendSocket(self.pipe)
+
+    async def test_stuck_datagram_sent_when_egress_recovers(self) -> None:
+        self.pipe.fill()
+        task = asyncio.create_task(self.egress.sendto(b"stuck", ("10.0.0.1", 9001)))
+        await asyncio.sleep(0.05)
+        self.assertFalse(task.done(), "send must wait out the backpressure")
+        self.assertEqual(self.pipe.sent, [])
+
+        # No new traffic arrives; the egress simply becomes writable again.
+        self.pipe.drain()
+        await asyncio.wait_for(task, timeout=1.0)
+        self.assertEqual(self.pipe.sent, [(b"stuck", ("10.0.0.1", 9001))])
+
+    async def test_every_waiter_resumes_after_recovery(self) -> None:
+        """Regression: concurrent waiters must all wake up, not just one."""
+
+        self.pipe.fill()
+        tasks = [
+            asyncio.create_task(
+                self.egress.sendto(f"p{index}".encode(), ("10.0.0.1", 9000 + index))
+            )
+            for index in range(4)
+        ]
+        await asyncio.sleep(0.05)
+        self.assertTrue(all(not task.done() for task in tasks))
+
+        self.pipe.drain()
+        await asyncio.wait_for(asyncio.gather(*tasks), timeout=2.0)
+        self.assertEqual(
+            self.pipe.sent,
+            [
+                (f"p{index}".encode(), ("10.0.0.1", 9000 + index))
+                for index in range(4)
+            ],
+        )
+
+    async def test_cancelled_waiter_releases_others_and_leaks_no_writer(self) -> None:
+        self.pipe.fill()
+        first = asyncio.create_task(self.egress.sendto(b"first", ("10.0.0.1", 9001)))
+        await asyncio.sleep(0.02)  # ``first`` now holds the lock and waits
+
+        first.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await first
+
+        # The cancelled waiter must not leave a writer registered on the
+        # descriptor (it would fire on every writable event forever).
+        loop = asyncio.get_running_loop()
+        if hasattr(loop, "_selector"):  # selector loops only
+            with self.assertRaises(KeyError):
+                loop._selector.get_key(self.pipe.fileno())
+
+        # ...and it must have released the lock: a new waiter can proceed.
+        second = asyncio.create_task(
+            self.egress.sendto(b"second", ("10.0.0.1", 9002))
+        )
+        await asyncio.sleep(0.02)
+        self.assertFalse(second.done())
+        self.pipe.drain()
+        await asyncio.wait_for(second, timeout=1.0)
+        self.assertEqual(self.pipe.sent, [(b"second", ("10.0.0.1", 9002))])
+
+    async def test_fast_path_send_is_not_queued_behind_a_waiter(self) -> None:
+        """A send on a healthy socket proceeds while another socket waits."""
+
+        self.pipe.fill()
+        waiter = asyncio.create_task(self.egress.sendto(b"queued", ("10.0.0.1", 9001)))
+        await asyncio.sleep(0.02)
+        self.assertFalse(waiter.done())
+
+        other_pipe = _PipeSocket()
+        self.addCleanup(other_pipe.close)
+        other = _SendSocket(other_pipe)
+        await other.sendto(b"immediate", ("10.0.0.2", 9001))
+        self.assertEqual(other_pipe.sent, [(b"immediate", ("10.0.0.2", 9001))])
+
+        self.pipe.drain()
+        await asyncio.wait_for(waiter, timeout=1.0)
+
+
+class BackpressureIsolationTests(unittest.IsolatedAsyncioTestCase):
+    """Terminal-level isolation while sends are stuck or failing."""
+
+    async def asyncSetUp(self) -> None:
+        self.net = Network()
+        self.fwd = make_forwarder(self.net, max_pending=10)
+        self.addAsyncCleanup(self.fwd.close)
+
+    async def test_unregister_while_blocked_drops_only_that_terminal(self) -> None:
+        gate = self.net.block("127.0.0.1:9501")
+        blocked = await self.fwd.register(
+            "blocked", "127.0.0.1:9501", interval=0, program="a"
+        )
+        other = await self.fwd.register(
+            "other", "127.0.0.1:9502", interval=0, program="a"
+        )
+        self.fwd.ingest("a", b"p1")
+        await wait_for(
+            lambda: self.net.awaiting == 1 and other.sent == 1,
+            what="blocked send in flight, other terminal served",
+        )
+        self.fwd.ingest("a", b"p2")
+        self.fwd.ingest("a", b"p3")
+        await wait_for(lambda: other.sent == 3, what="other terminal drains")
+        self.assertEqual(len(blocked.pending), 2)
+
+        # Unregistering the blocked terminal must drop only its own unsent
+        # datagrams (the in-flight one and the queued ones).
+        self.assertTrue(await self.fwd.unregister("blocked"))
+        self.assertEqual(len(blocked.pending), 0)
+
+        gate.set()
+        self.fwd.ingest("a", b"p4")
+        await wait_for(lambda: other.sent == 4, what="other terminal keeps going")
+        self.assertEqual(
+            self.net.payloads("127.0.0.1:9502"), [b"p1", b"p2", b"p3", b"p4"]
+        )
+        self.assertEqual(self.net.payloads("127.0.0.1:9501"), [])
+
+    async def test_terminal_with_failing_egress_does_not_affect_others(self) -> None:
+        self.net.fail("127.0.0.1:9511")
+        bad = await self.fwd.register(
+            "bad", "127.0.0.1:9511", interval=0, program="a"
+        )
+        good = await self.fwd.register(
+            "good", "127.0.0.1:9512", interval=0, program="a"
+        )
+        for index in range(3):
+            self.fwd.ingest("a", f"m{index}".encode())
+        await wait_for(lambda: good.sent == 3, what="good terminal")
+        await wait_for(lambda: bad.failures == 3, what="bad terminal failures")
+        self.assertEqual(
+            self.net.payloads("127.0.0.1:9512"), [b"m0", b"m1", b"m2"]
+        )
+        self.assertEqual(self.net.payloads("127.0.0.1:9511"), [])
+        # The failing terminal's sender task survives and keeps trying.
+        self.assertFalse(bad.task.done())
+        self.fwd.ingest("a", b"m3")
+        await wait_for(lambda: bad.failures == 4, what="bad terminal retries")
+
+
+class SendSocketBoundTests(unittest.IsolatedAsyncioTestCase):
+    """The number of sender sockets is bounded, independent of terminals."""
+
+    async def test_single_sender_socket_for_many_terminals(self) -> None:
+        settings = Settings(
+            programs=(Program("a", 0), Program("b", 0)),
+            max_pending=5,
+            listen_host="127.0.0.1",
+        )
+        fwd = Forwarder(settings)
+        self.addAsyncCleanup(fwd.close)
+        self.assertEqual(fwd.send_socket_count, 0)
+        await fwd.start()
+        self.assertEqual(fwd.send_socket_count, 1)
+
+        for index in range(8):
+            await fwd.register(
+                f"t{index}", f"127.0.0.1:{20000 + index}", interval=0, program="a"
+            )
+            fwd.ingest("a", f"m{index}".encode())
+        await asyncio.sleep(0.1)
+        self.assertEqual(fwd.send_socket_count, 1)
 
 
 class SwitchTests(unittest.IsolatedAsyncioTestCase):
